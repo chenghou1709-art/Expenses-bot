@@ -31,6 +31,7 @@ function logFailure(stage, error) {
   const secrets = [
     token,
     process.env.GEMINI_API_KEY,
+    process.env.OPENAI_API_KEY?.trim(),
     process.env.ACTUAL_SERVER_PASSWORD,
     process.env.ACTUAL_BUDGET_PASSWORD,
   ].filter(Boolean);
@@ -286,6 +287,42 @@ async function generateGemini(body) {
     throw new Error("Gemini did not return a complete response.");
   }
   return output;
+}
+
+async function answerQuestion(text, openAIKey) {
+  const instructions = "Answer in the language of the question. Keep replies concise and use plain text. You have no access to the user's Actual budget, receipts or prior messages. Never claim to have read or changed them.";
+  if (!openAIKey) {
+    return generateGemini({
+      systemInstruction: { parts: [{ text: instructions }] },
+      contents: [{ role: "user", parts: [{ text }] }],
+    });
+  }
+
+  const response = await fetch("https://api.openai.com/v1/responses", {
+    method: "POST",
+    headers: { Authorization: `Bearer ${openAIKey}`, "Content-Type": "application/json" },
+    signal: AbortSignal.timeout(45000),
+    body: JSON.stringify({
+      model: process.env.OPENAI_MODEL?.trim() || "gpt-4.1-mini",
+      instructions,
+      input: text,
+      store: false,
+    }),
+  });
+  if (!response.ok) throw new Error(`OpenAI HTTP ${response.status}.`);
+
+  const result = await response.json();
+  const answer = (result.output || [])
+    .filter(item => item.type === "message" && item.role === "assistant")
+    .flatMap(item => item.content)
+    .filter(part => part.type === "output_text")
+    .map(part => part.text)
+    .join("\n")
+    .trim();
+  if (result.status !== "completed" || !answer) {
+    throw new Error("OpenAI did not return a complete response.");
+  }
+  return answer;
 }
 
 async function geminiPreview(image) {
@@ -574,15 +611,13 @@ async function handleMessage(message) {
     }
 
     if (isQuestion) {
-      if (!process.env.GEMINI_API_KEY?.trim()) {
-        await reply(chatId, "AI replies need GEMINI_API_KEY configured in Render.");
+      const openAIKey = process.env.OPENAI_API_KEY?.trim();
+      if (!openAIKey && !process.env.GEMINI_API_KEY?.trim()) {
+        await reply(chatId, "AI replies need OPENAI_API_KEY or GEMINI_API_KEY configured in Render.");
         return;
       }
 
-      const answer = await generateGemini({
-        systemInstruction: { parts: [{ text: "Answer in the language of the question. Keep replies concise and use plain text. You have no access to the user's Actual budget, receipts or prior messages. Never claim to have read or changed them." }] },
-        contents: [{ role: "user", parts: [{ text }] }],
-      });
+      const answer = await answerQuestion(text, openAIKey);
       const characters = Array.from(answer);
       for (let offset = 0; offset < characters.length; offset += 1900) {
         await reply(chatId, characters.slice(offset, offset + 1900).join(""));
