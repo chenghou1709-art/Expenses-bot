@@ -5,7 +5,10 @@ const { createWorker } = require("tesseract.js");
 const token = process.env.TELEGRAM_BOT_TOKEN;
 const publicUrl = process.env.RENDER_EXTERNAL_URL;
 const allowedUsers = new Set(
-  (process.env.ALLOWED_TELEGRAM_IDS || "").split(",").map(id => id.trim())
+  (process.env.ALLOWED_TELEGRAM_IDS || "")
+    .split(",")
+    .map(id => id.trim())
+    .filter(Boolean)
 );
 
 if (!token || !publicUrl) {
@@ -14,6 +17,7 @@ if (!token || !publicUrl) {
 }
 
 const webhookSecret = createHash("sha256").update(token).digest("hex");
+const maxImageSize = 5 * 1024 * 1024;
 let readingReceipt = false;
 
 async function telegram(method, payload) {
@@ -37,30 +41,47 @@ function reply(chatId, text) {
 
 function receiptPreview(text) {
   const lines = text.split(/\r?\n/).map(line => line.trim()).filter(Boolean);
+  const paidLabel = /^(?:you\s+paid|amount\s+paid)(?=\s|:|$)\s*:?\s*/i;
+  const payeeLabel = /^(?:paid\s+to|to|merchant(?:\s+name)?|recipient)(?=\s|:|$)\s*:?\s*/i;
+  const dateLabel = /^(?:payment\s+time|transaction\s+date|payment\s+date|date\s+and\s+time|date\s*&\s*time)(?=\s|:|$)\s*:?\s*/i;
+  const referenceLabel = /^(?:transaction\s+(?:id|no\.?|number)|reference(?:\s+(?:id|no\.?|number))?)(?=\s|:|$)\s*:?\s*/i;
+  const otherLabel = /^(?:payment\s+details|total\s+rewards?|rewards?|view\s+more)(?=\s|:|$)/i;
+  const labels = [paidLabel, payeeLabel, dateLabel, referenceLabel, otherLabel];
 
   function field(label) {
     const index = lines.findIndex(line => label.test(line));
-    if (index === -1) return "";
-    return lines[index].replace(label, "").trim() || lines[index + 1] || "";
+    if (index < 0) return "";
+
+    const inline = lines[index].replace(label, "").trim();
+    if (inline) return inline;
+
+    const next = lines[index + 1] || "";
+    return labels.some(other => other.test(next)) ? "" : next;
   }
 
-  const amounts = [...new Set(
-    [...text.matchAll(/\b(?:RM|MYR)\s*(\d[\d,]*\.\d{2})\b/gi)]
-      .map(match => match[1].replace(/,/g, ""))
-  )];
+  function amountsIn(value) {
+    return [...new Set(
+      [...value.matchAll(/\b(?:RM|MYR)\s*(\d[\d,]*\.\d{2})\b/gi)]
+        .map(match => match[1].replace(/,/g, ""))
+    )];
+  }
 
-  const amount = amounts.length === 1
-    ? `RM ${amounts[0]}`
-    : amounts.length > 1
-      ? `Check which amount is correct: ${amounts.map(value => `RM ${value}`).join(", ")}`
-      : "Could not read";
+  const paidAmounts = amountsIn(field(paidLabel));
+  const candidates = paidAmounts.length ? paidAmounts : amountsIn(text);
+
+  let amount = "Could not read";
+  if (paidAmounts.length === 1) {
+    amount = `RM ${paidAmounts[0]}`;
+  } else if (candidates.length) {
+    amount = `Please verify ${candidates.map(value => `RM ${value}`).join(" or ")}`;
+  }
 
   const date =
-    field(/^(?:transaction date|payment date|date and time|date & time)\s*:?\s*/i) ||
+    field(dateLabel) ||
     text.match(/\b(?:\d{4}[-/]\d{1,2}[-/]\d{1,2}|\d{1,2}[/.-]\d{1,2}[/.-]\d{4}|\d{1,2}\s+[A-Za-z]{3,9}\s+\d{4})\b/)?.[0];
 
-  const payee = field(/^(?:paid to|merchant(?: name)?|recipient)(?=\s|:|$)\s*:?\s*/i);
-  const reference = field(/^(?:transaction (?:id|no\.?)|reference(?: (?:id|no\.?|number))?)(?=\s|:|$)\s*:?\s*/i);
+  const payee = field(payeeLabel).replace(/^[^\p{L}\p{N}]+/u, "").trim();
+  const reference = field(referenceLabel);
 
   return [
     "Receipt preview — please verify against your screenshot",
@@ -75,6 +96,8 @@ function receiptPreview(text) {
 
 async function readReceipt(fileId) {
   const file = await telegram("getFile", { file_id: fileId });
+  if (!file.file_path) throw new Error("Telegram did not return a file path.");
+
   const response = await fetch(
     `https://api.telegram.org/file/bot${token}/${file.file_path}`,
     { signal: AbortSignal.timeout(15000) }
@@ -83,6 +106,8 @@ async function readReceipt(fileId) {
   if (!response.ok) throw new Error("Could not download the image.");
 
   const image = Buffer.from(await response.arrayBuffer());
+  if (image.length > maxImageSize) throw new Error("Image exceeds 5 MB.");
+
   const worker = await createWorker("eng");
   try {
     const result = await worker.recognize(image);
@@ -109,10 +134,12 @@ async function handleMessage(message) {
     return;
   }
 
-  const file =
-    message.photo?.at(-1) ||
-    (message.document?.mime_type?.startsWith("image/") ? message.document : null);
+  const document = message.document;
+  const isImageFile =
+    document?.mime_type?.startsWith("image/") ||
+    /\.(png|jpe?g|webp)$/i.test(document?.file_name || "");
 
+  const file = message.photo?.at(-1) || (isImageFile ? document : null);
   if (!file) return;
 
   if (!allowedUsers.has(userId)) {
@@ -120,13 +147,13 @@ async function handleMessage(message) {
     return;
   }
 
-  if (file.file_size > 5 * 1024 * 1024) {
+  if (file.file_size > maxImageSize) {
     await reply(chatId, "Please send an image under 5 MB.");
     return;
   }
 
   if (readingReceipt) {
-    await reply(chatId, "I'm reading another receipt. Please resend this one when the first preview arrives.");
+    await reply(chatId, "I'm reading another receipt. Please resend yours when the first preview arrives.");
     return;
   }
 
@@ -135,8 +162,8 @@ async function handleMessage(message) {
     await reply(chatId, "Reading your receipt…");
     await reply(chatId, await readReceipt(file.file_id));
   } catch {
-    console.error("Receipt OCR failed.");
-    await reply(chatId, "I couldn't read that image. Try a clear PNG or JPG screenshot.");
+    console.error("Receipt processing failed.");
+    await reply(chatId, "I couldn't read that image. Try sending the original PNG or JPG screenshot.");
   } finally {
     readingReceipt = false;
   }
@@ -144,7 +171,7 @@ async function handleMessage(message) {
 
 const server = http.createServer(async (req, res) => {
   if (req.method === "GET" && req.url === "/") {
-    res.writeHead(200).end("Expenses Bot is running. Receipt preview active.");
+    res.writeHead(200).end("Expenses Bot is running. ShopeePay preview active.");
     return;
   }
 
@@ -177,7 +204,7 @@ server.listen(process.env.PORT || 10000, "0.0.0.0", async () => {
       secret_token: webhookSecret,
       allowed_updates: ["message"],
     });
-    console.log("Telegram webhook registered. Receipt preview active.");
+    console.log("Telegram webhook registered. ShopeePay preview active.");
   } catch (error) {
     console.error("Webhook setup failed:", error.message);
     process.exit(1);
