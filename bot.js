@@ -28,7 +28,7 @@ async function telegram(method, payload) {
 
 const server = http.createServer(async (req, res) => {
   if (req.method === "GET" && req.url === "/") {
-    res.writeHead(200).end("Expenses Bot is running.");
+    res.writeHead(200).end("Expenses Bot is running. Receipt handler v2 active.");
     return;
   }
 
@@ -49,20 +49,43 @@ const server = http.createServer(async (req, res) => {
     }
 
     const { message } = JSON.parse(body);
-    const command = message?.text?.trim().split(/\s+/)[0]?.split("@")[0];
 
-    if (message?.chat?.type === "private") {
-      if (command === "/start" || command === "/help") {
-        await telegram("sendMessage", {
-          chat_id: message.chat.id,
-          text: "Expenses Bot is working.",
-        });
-      } else if (message.photo?.length) {
-        await telegram("sendMessage", {
-          chat_id: message.chat.id,
-          text: "Screenshot received. No transaction has been added yet.",
-        });
-      }
+    if (message?.chat?.type !== "private") {
+      res.writeHead(200).end("OK");
+      return;
+    }
+
+    const command = message.text?.trim().split(/\s+/)[0]?.split("@")[0];
+    const isPhoto = Boolean(message.photo?.length);
+    const isImageFile =
+      message.document?.mime_type?.startsWith("image/") ||
+      /\.(png|jpe?g|webp|heic|heif)$/i.test(message.document?.file_name || "");
+
+    const messageType = isPhoto
+      ? "photo"
+      : isImageFile
+        ? "image file"
+        : message.document
+          ? "other file"
+          : "other message";
+
+    console.log(`Telegram received: ${messageType}`);
+
+    if (command === "/start" || command === "/help") {
+      await telegram("sendMessage", {
+        chat_id: message.chat.id,
+        text: "Expenses Bot is working. Receipt handler v2 active.",
+      });
+    } else if (isPhoto || isImageFile) {
+      await telegram("sendMessage", {
+        chat_id: message.chat.id,
+        text: "Screenshot received. No transaction has been added yet.",
+      });
+    } else if (message.document) {
+      await telegram("sendMessage", {
+        chat_id: message.chat.id,
+        text: "File received. Please send a photo or a PNG or JPG screenshot.",
+      });
     }
 
     res.writeHead(200).end("OK");
@@ -79,7 +102,7 @@ server.listen(process.env.PORT || 10000, "0.0.0.0", async () => {
       secret_token: webhookSecret,
       allowed_updates: ["message"],
     });
-    console.log("Telegram webhook registered.");
+    console.log("Telegram webhook registered. Receipt handler v2 active.");
   } catch (error) {
     console.error("Webhook setup failed:", error.message);
     process.exit(1);
