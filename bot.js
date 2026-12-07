@@ -268,11 +268,12 @@ async function geminiHistoryPreview(image) {
     }
   );
 
-  const result = await response.json();
+    const result = await response.json();
   if (!response.ok) {
-    throw new Error(
-      `Gemini request failed (HTTP ${response.status}, ${result.error?.status || "UNKNOWN"}, model ${model}).`
-    );
+    const status = result.error?.status || "UNKNOWN";
+    const detail = String(result.error?.message || "No details returned")
+      .replaceAll(key, "[redacted]");
+    throw new Error(`Gemini HTTP ${response.status} (${status}, model ${model}): ${detail}`);
   }
 
   const candidate = result.candidates?.[0];
