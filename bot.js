@@ -4,11 +4,9 @@ const { createWorker } = require("tesseract.js");
 
 const token = process.env.TELEGRAM_BOT_TOKEN;
 const publicUrl = process.env.RENDER_EXTERNAL_URL;
+const accountName = process.env.ACTUAL_ACCOUNT_NAME?.trim() || "Trip 2026";
 const allowedUsers = new Set(
-  (process.env.ALLOWED_TELEGRAM_IDS || "")
-    .split(",")
-    .map(id => id.trim())
-    .filter(Boolean)
+  (process.env.ALLOWED_TELEGRAM_IDS || "").split(",").map(id => id.trim()).filter(Boolean)
 );
 
 if (!token || !publicUrl) {
@@ -20,6 +18,11 @@ const webhookSecret = createHash("sha256").update(token).digest("hex");
 const maxImageSize = 5 * 1024 * 1024;
 let readingReceipt = false;
 
+function logFailure(stage, error) {
+  const detail = String(error?.message || error).replaceAll(token, "[redacted]");
+  console.error(`${stage}: ${detail}`);
+}
+
 async function telegram(method, payload) {
   const response = await fetch(`https://api.telegram.org/bot${token}/${method}`, {
     method: "POST",
@@ -30,7 +33,7 @@ async function telegram(method, payload) {
 
   const result = await response.json();
   if (!response.ok || !result.ok) {
-    throw new Error(`Telegram ${method} failed (${response.status}).`);
+    throw new Error(`Telegram ${method} failed (${response.status}): ${result.description || "unknown error"}`);
   }
   return result.result;
 }
@@ -42,10 +45,10 @@ function reply(chatId, text) {
 function receiptPreview(text) {
   const lines = text.split(/\r?\n/).map(line => line.trim()).filter(Boolean);
   const paidLabel = /^(?:you\s+paid|amount\s+paid)(?=\s|:|$)\s*:?\s*/i;
-  const payeeLabel = /^(?:paid\s+to|to|merchant(?:\s+name)?|recipient)(?=\s|:|$)\s*:?\s*/i;
+  const payeeLabel = /^(?:recipient\s+id\s+no\.?|paid\s+to|to|merchant(?:\s+name)?|recipient(?!\s+(?:reference|id)))(?=\s|:|$)\s*:?\s*/i;
   const dateLabel = /^(?:payment\s+time|transaction\s+date|payment\s+date|date\s+and\s+time|date\s*&\s*time)(?=\s|:|$)\s*:?\s*/i;
   const referenceLabel = /^(?:transaction\s+(?:id|no\.?|number)|reference(?:\s+(?:id|no\.?|number))?)(?=\s|:|$)\s*:?\s*/i;
-  const otherLabel = /^(?:payment\s+details|total\s+rewards?|rewards?|view\s+more)(?=\s|:|$)/i;
+  const otherLabel = /^(?:recipient\s+reference|payment\s+details|total\s+rewards?|rewards?|view\s+more)(?=\s|:|$)/i;
   const labels = [paidLabel, payeeLabel, dateLabel, referenceLabel, otherLabel];
 
   function field(label) {
@@ -53,10 +56,8 @@ function receiptPreview(text) {
     if (index < 0) return "";
 
     const inline = lines[index].replace(label, "").trim();
-    if (inline) return inline;
-
     const next = lines[index + 1] || "";
-    return labels.some(other => other.test(next)) ? "" : next;
+    return inline || (labels.some(other => other.test(next)) ? "" : next);
   }
 
   function amountsIn(value) {
@@ -66,54 +67,141 @@ function receiptPreview(text) {
     )];
   }
 
-  const paidAmounts = amountsIn(field(paidLabel));
-  const candidates = paidAmounts.length ? paidAmounts : amountsIn(text);
-
+  const paid = amountsIn(field(paidLabel));
+  const candidates = paid.length ? paid : amountsIn(text);
   let amount = "Could not read";
-  if (paidAmounts.length === 1) {
-    amount = `RM ${paidAmounts[0]}`;
+
+  if (paid.length === 1) {
+    amount = `RM ${paid[0]}`;
   } else if (candidates.length) {
     amount = `Please verify ${candidates.map(value => `RM ${value}`).join(" or ")}`;
   }
 
-  const date =
-    field(dateLabel) ||
+  const date = field(dateLabel) ||
     text.match(/\b(?:\d{4}[-/]\d{1,2}[-/]\d{1,2}|\d{1,2}[/.-]\d{1,2}[/.-]\d{4}|\d{1,2}\s+[A-Za-z]{3,9}\s+\d{4})\b/)?.[0];
 
   const payee = field(payeeLabel).replace(/^[^\p{L}\p{N}]+/u, "").trim();
-  const reference = field(referenceLabel);
 
   return [
     "Receipt preview — please verify against your screenshot",
     `Amount: ${amount}`,
     `Date: ${date || "Could not read"}`,
     `Payee: ${payee || "Could not read"}`,
-    `Reference: ${reference || "Could not read"}`,
+    `Reference: ${field(referenceLabel) || "Could not read"}`,
     "",
     "No transaction has been added to Actual.",
   ].join("\n");
 }
 
-async function readReceipt(fileId) {
-  const file = await telegram("getFile", { file_id: fileId });
-  if (!file.file_path) throw new Error("Telegram did not return a file path.");
+function historyPreview(text) {
+  const dateLabel = /^Transaction\s+Date\s*:\s*/i;
+  const amountAtEnd = /([−–-]?)\s*RM\s*(\d[\d,]*\.\d{2})\s*$/i;
+  const heading = /^(?:Transactions\b|Transaction History\b|Yesterday$|Today$|\d{1,2}\s+[A-Za-z]{3}\s+\d{4}$)/i;
+  const lines = text.split(/\r?\n/).map(line => line.trim()).filter(Boolean);
 
-  const response = await fetch(
-    `https://api.telegram.org/file/bot${token}/${file.file_path}`,
-    { signal: AbortSignal.timeout(15000) }
-  );
+  const rows = [];
+  let descriptionLines = [];
+  let unreadableRows = 0;
 
-  if (!response.ok) throw new Error("Could not download the image.");
+  for (const line of lines) {
+    if (heading.test(line)) {
+      if (descriptionLines.some(value => amountAtEnd.test(value))) unreadableRows++;
+      descriptionLines = [];
+      continue;
+    }
 
-  const image = Buffer.from(await response.arrayBuffer());
-  if (image.length > maxImageSize) throw new Error("Image exceeds 5 MB.");
+    if (!dateLabel.test(line)) {
+      descriptionLines.push(line);
+      continue;
+    }
 
-  const worker = await createWorker("eng");
+    const description = descriptionLines.join(" ");
+    descriptionLines = [];
+
+    const amount = description.match(amountAtEnd);
+    const payee = amount ? description.slice(0, amount.index).trim() : "";
+    const rawDate = line.replace(dateLabel, "");
+    const date = rawDate.replace(/^OS(?=\s)/i, "05");
+
+    if (!amount || !payee || !/^\d{1,2}\s+[A-Za-z]{3}\s+\d{4}$/.test(date)) {
+      unreadableRows++;
+      continue;
+    }
+
+    const signedAmount = `${amount[1] ? "−" : "+"}RM${amount[2]}`;
+    const paymentReview = /PYMT@|SPAYLATER|GRABPAY/i.test(payee);
+    const flags = [];
+    if (paymentReview) flags.push("check payment type");
+    if (date !== rawDate) flags.push("verify date");
+
+    rows.push(
+      `${rows.length + 1}. ${date} · ${signedAmount} · ${payee}` +
+      (flags.length ? ` [${flags.join(", ")}]` : "")
+    );
+  }
+
+  if (descriptionLines.some(value => amountAtEnd.test(value))) unreadableRows++;
+
+  return [
+    `Transaction history preview · ${accountName}`,
+    `${rows.length} readable rows${unreadableRows ? ` · ${unreadableRows} incomplete` : ""}`,
+    "",
+    ...rows,
+    "",
+    "Compare the row count, signs and amounts with the screenshot. Nothing was added to Actual.",
+  ].join("\n");
+}
+
+async function readImage(fileId) {
+  let stage = "Telegram file lookup";
+  let worker;
+
   try {
+    const file = await telegram("getFile", { file_id: fileId });
+    if (!file.file_path) throw new Error("Telegram did not return a file path.");
+
+    stage = "Image download";
+    const response = await fetch(
+      `https://api.telegram.org/file/bot${token}/${file.file_path}`,
+      { signal: AbortSignal.timeout(20000) }
+    );
+    if (!response.ok) throw new Error(`HTTP ${response.status}`);
+
+    const image = Buffer.from(await response.arrayBuffer());
+    if (!image.length || image.length > maxImageSize) {
+      throw new Error("Image is empty or exceeds 5 MB.");
+    }
+
+    stage = "OCR startup";
+    worker = await createWorker("eng");
+
+    stage = "OCR first pass";
     const result = await worker.recognize(image);
-    return receiptPreview(result.data.text);
+    const text = result.data.text;
+    const dateCount = (text.match(/Transaction\s+Date\s*:/gi) || []).length;
+    const isHistory = /Transaction\s+History/i.test(text) || dateCount > 1;
+
+    if (isHistory) {
+      stage = "OCR transaction history";
+      await worker.setParameters({ tessedit_pageseg_mode: "6" });
+      const batch = await worker.recognize(image);
+
+      stage = "Transaction history parser";
+      return historyPreview(batch.data.text);
+    }
+
+    stage = "Single receipt parser";
+    return receiptPreview(text);
+  } catch (error) {
+    throw new Error(`${stage}: ${error?.message || error}`);
   } finally {
-    await worker.terminate();
+    if (worker) {
+      try {
+        await worker.terminate();
+      } catch (error) {
+        logFailure("OCR cleanup failed", error);
+      }
+    }
   }
 }
 
@@ -130,7 +218,7 @@ async function handleMessage(message) {
   }
 
   if (command === "/start" || command === "/help") {
-    await reply(chatId, "Expenses Bot is working. Send a receipt for a preview, or use /id for setup.");
+    await reply(chatId, "Expenses Bot is working. Send a receipt or transaction-history screenshot for a preview.");
     return;
   }
 
@@ -138,8 +226,8 @@ async function handleMessage(message) {
   const isImageFile =
     document?.mime_type?.startsWith("image/") ||
     /\.(png|jpe?g|webp)$/i.test(document?.file_name || "");
-
   const file = message.photo?.at(-1) || (isImageFile ? document : null);
+
   if (!file) return;
 
   if (!allowedUsers.has(userId)) {
@@ -153,17 +241,21 @@ async function handleMessage(message) {
   }
 
   if (readingReceipt) {
-    await reply(chatId, "I'm reading another receipt. Please resend yours when the first preview arrives.");
+    await reply(chatId, "I'm reading another image. Please resend yours when the first preview arrives.");
     return;
   }
 
   readingReceipt = true;
   try {
-    await reply(chatId, "Reading your receipt…");
-    await reply(chatId, await readReceipt(file.file_id));
-  } catch {
-    console.error("Receipt processing failed.");
-    await reply(chatId, "I couldn't read that image. Try sending the original PNG or JPG screenshot.");
+    await reply(chatId, "Reading your image…");
+    const preview = await readImage(file.file_id);
+    const messageText = preview.length <= 3900
+      ? preview
+      : "The preview is too long. Send fewer transactions per screenshot so you can verify every row.";
+    await reply(chatId, messageText);
+  } catch (error) {
+    logFailure("Receipt processing failed", error);
+    await reply(chatId, "Receipt processing failed. Check Render Logs for the error.");
   } finally {
     readingReceipt = false;
   }
@@ -171,7 +263,7 @@ async function handleMessage(message) {
 
 const server = http.createServer(async (req, res) => {
   if (req.method === "GET" && req.url === "/") {
-    res.writeHead(200).end("Expenses Bot is running. ShopeePay preview active.");
+    res.writeHead(200).end("Expenses Bot is running. Batch preview active.");
     return;
   }
 
@@ -191,7 +283,7 @@ const server = http.createServer(async (req, res) => {
     const { message } = JSON.parse(body);
 
     res.writeHead(200).end("OK");
-    handleMessage(message).catch(() => console.error("Could not reply in Telegram."));
+    handleMessage(message).catch(error => logFailure("Telegram reply failed", error));
   } catch {
     res.writeHead(400).end();
   }
@@ -204,9 +296,9 @@ server.listen(process.env.PORT || 10000, "0.0.0.0", async () => {
       secret_token: webhookSecret,
       allowed_updates: ["message"],
     });
-    console.log("Telegram webhook registered. ShopeePay preview active.");
+    console.log("Telegram webhook registered. Batch preview active.");
   } catch (error) {
-    console.error("Webhook setup failed:", error.message);
+    logFailure("Webhook setup failed", error);
     process.exit(1);
   }
 });
