@@ -6,7 +6,10 @@ const token = process.env.TELEGRAM_BOT_TOKEN;
 const publicUrl = process.env.RENDER_EXTERNAL_URL;
 const accountName = process.env.ACTUAL_ACCOUNT_NAME?.trim() || "Trip 2026";
 const allowedUsers = new Set(
-  (process.env.ALLOWED_TELEGRAM_IDS || "").split(",").map(id => id.trim()).filter(Boolean)
+  (process.env.ALLOWED_TELEGRAM_IDS || "")
+    .split(",")
+    .map(id => id.trim())
+    .filter(Boolean)
 );
 
 if (!token || !publicUrl) {
@@ -23,13 +26,34 @@ function logFailure(stage, error) {
   console.error(`${stage}: ${detail}`);
 }
 
+async function withNetworkRetry(request, attempts = 3) {
+  for (let attempt = 1; ; attempt++) {
+    try {
+      return await request();
+    } catch (error) {
+      const cause = error.cause;
+      const codes = cause?.errors?.map(item => item.code).filter(Boolean);
+      const reason = cause?.code || codes?.join(", ") || error.code || error.name;
+      if (attempt === attempts) {
+        throw new Error(`${error.message} (${reason})`);
+      }
+      console.warn(`Network request failed (${reason}). Retrying ${attempt}/${attempts - 1}.`);
+      await new Promise(resolve => setTimeout(resolve, attempt * 1000));
+    }
+  }
+}
+
 async function telegram(method, payload) {
-  const response = await fetch(`https://api.telegram.org/bot${token}/${method}`, {
-    method: "POST",
-    headers: { "Content-Type": "application/json" },
-    body: JSON.stringify(payload),
-    signal: AbortSignal.timeout(15000),
-  });
+  const attempts = method === "getFile" || method === "setWebhook" ? 3 : 1;
+  const response = await withNetworkRetry(
+    () => fetch(`https://api.telegram.org/bot${token}/${method}`, {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify(payload),
+      signal: AbortSignal.timeout(15000),
+    }),
+    attempts
+  );
 
   const result = await response.json();
   if (!response.ok || !result.ok) {
@@ -115,7 +139,7 @@ function historyPreview(text) {
       continue;
     }
 
-        const description = descriptionLines.join(" ");
+    const description = descriptionLines.join(" ");
     descriptionLines = [];
 
     const dateLine = line.replace(dateLabel, "");
@@ -172,13 +196,18 @@ async function readImage(fileId) {
     if (!file.file_path) throw new Error("Telegram did not return a file path.");
 
     stage = "Image download";
-    const response = await fetch(
-      `https://api.telegram.org/file/bot${token}/${file.file_path}`,
-      { signal: AbortSignal.timeout(20000) }
-    );
-    if (!response.ok) throw new Error(`HTTP ${response.status}`);
+    const download = await withNetworkRetry(async () => {
+      const response = await fetch(
+        `https://api.telegram.org/file/bot${token}/${file.file_path}`,
+        { signal: AbortSignal.timeout(20000) }
+      );
+      return response.ok
+        ? { image: Buffer.from(await response.arrayBuffer()) }
+        : { status: response.status };
+    });
+    if (!download.image) throw new Error(`HTTP ${download.status}`);
 
-    const image = Buffer.from(await response.arrayBuffer());
+    const image = download.image;
     if (!image.length || image.length > maxImageSize) {
       throw new Error("Image is empty or exceeds 5 MB.");
     }
@@ -307,7 +336,7 @@ server.listen(process.env.PORT || 10000, "0.0.0.0", async () => {
       secret_token: webhookSecret,
       allowed_updates: ["message"],
     });
-    console.log("Telegram webhook registered. Batch preview active.");
+    console.log("Telegram webhook registered. Batch preview and network retries active.");
   } catch (error) {
     logFailure("Webhook setup failed", error);
     process.exit(1);
