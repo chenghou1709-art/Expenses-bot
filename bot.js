@@ -22,6 +22,7 @@ async function telegram(method, payload) {
   if (!response.ok || !result.ok) {
     throw new Error(`${method} failed: ${result.description || response.status}`);
   }
+
   return result.result;
 }
 
@@ -43,20 +44,25 @@ const server = http.createServer(async (req, res) => {
 
   try {
     let body = "";
-    for await (const chunk of req) body += chunk;
+    for await (const chunk of req) {
+      body += chunk;
+    }
+
     const { message } = JSON.parse(body);
     const command = message?.text?.trim().split(/\s+/)[0]?.split("@")[0];
 
-    if (message?.chat.type === "private" && ["/start", "/help"].includes(command)) {
-      await telegram("sendMessage", {
-        chat_id: message.chat.id,
-        text: "Expenses Bot is working.",
-          } else if (message?.chat.type === "private" && message.photo?.length) {
-      await telegram("sendMessage", {
-        chat_id: message.chat.id,
-        text: "Screenshot received. No transaction has been added yet.",
-      });
-    });
+    if (message?.chat?.type === "private") {
+      if (command === "/start" || command === "/help") {
+        await telegram("sendMessage", {
+          chat_id: message.chat.id,
+          text: "Expenses Bot is working.",
+        });
+      } else if (message.photo?.length) {
+        await telegram("sendMessage", {
+          chat_id: message.chat.id,
+          text: "Screenshot received. No transaction has been added yet.",
+        });
+      }
     }
 
     res.writeHead(200).end("OK");
