@@ -4,6 +4,7 @@ const { mkdtemp, rm } = require("node:fs/promises");
 const { tmpdir } = require("node:os");
 const { join } = require("node:path");
 const { createWorker } = require("tesseract.js");
+const { createExpenseAction } = require("./expense-action");
 
 const token = process.env.TELEGRAM_BOT_TOKEN;
 const publicUrl = process.env.RENDER_EXTERNAL_URL;
@@ -30,6 +31,7 @@ let busy = false;
 function logFailure(stage, error) {
   const secrets = [
     token,
+    process.env.EXPENSE_ACTION_KEY,
     process.env.GEMINI_API_KEY,
     process.env.ACTUAL_SERVER_PASSWORD,
     process.env.ACTUAL_BUDGET_PASSWORD,
@@ -627,7 +629,26 @@ async function handleMessage(message) {
   }
 }
 
+const expenseAction = createExpenseAction({
+  accountName,
+  logFailure,
+  importIntoActual: async (transactions, destination) => {
+    if (busy) throw new Error("Another expense operation is in progress.");
+    busy = true;
+    try {
+      return await importIntoActual(transactions, destination);
+    } finally {
+      busy = false;
+    }
+  },
+});
+
 const server = http.createServer(async (req, res) => {
+  if (req.url === "/gpt/expenses/preview" || req.url === "/gpt/expenses/import") {
+    await expenseAction(req, res);
+    return;
+  }
+
   if (req.method === "GET" && req.url === "/") {
     res.writeHead(200).end("Expenses Bot is running. ShopeePay and Actual import ready.");
     return;
