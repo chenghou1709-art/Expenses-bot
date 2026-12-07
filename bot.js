@@ -51,7 +51,12 @@ const server = http.createServer(async (req, res) => {
       await telegram("sendMessage", {
         chat_id: message.chat.id,
         text: "Expenses Bot is working.",
+          } else if (message?.chat.type === "private" && message.photo?.length) {
+      await telegram("sendMessage", {
+        chat_id: message.chat.id,
+        text: "Screenshot received. No transaction has been added yet.",
       });
+    });
     }
 
     res.writeHead(200).end("OK");
