@@ -115,13 +115,24 @@ function historyPreview(text) {
       continue;
     }
 
-    const description = descriptionLines.join(" ");
+        const description = descriptionLines.join(" ");
     descriptionLines = [];
 
-    const amount = description.match(amountAtEnd);
-    const payee = amount ? description.slice(0, amount.index).trim() : "";
-    const rawDate = line.replace(dateLabel, "");
+    const dateLine = line.replace(dateLabel, "");
+    const dateMatch = dateLine.match(
+      /^(\d{1,2}|OS)\s+([A-Za-z]{3})\s+(\d{4})\b/i
+    );
+    const rawDate = dateMatch ? dateMatch[0] : "";
     const date = rawDate.replace(/^OS(?=\s)/i, "05");
+
+    // OCR can put the amount on the merchant line or after the date.
+    const dateLineRemainder = dateLine.slice(rawDate.length).trim();
+    const merchantAmount = description.match(amountAtEnd);
+    const dateLineAmount = dateLineRemainder.match(amountAtEnd);
+    const amount = merchantAmount || dateLineAmount;
+    const payee = merchantAmount
+      ? description.slice(0, merchantAmount.index).trim()
+      : description.trim();
 
     if (!amount || !payee || !/^\d{1,2}\s+[A-Za-z]{3}\s+\d{4}$/.test(date)) {
       unreadableRows++;
