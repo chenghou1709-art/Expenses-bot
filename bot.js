@@ -419,8 +419,11 @@ async function readImage(fileId, caption) {
     }
 
     stage = "Single receipt parser";
+    const hasPaymentDetails = /^\s*payment[ \t]+details\b/im.test(text) &&
+      /^\s*to(?=[ \t:]|$)/im.test(text);
     const hasShopeePayLayout = /\byou\s+paid\b/i.test(text) &&
-      /\bpayment\s+time\b/i.test(text) && /\brecipient\s+id\s+no\b/i.test(text);
+      /\bpayment\s+time\b/i.test(text) &&
+      (/\brecipient\s+id\s+no\b/i.test(text) || hasPaymentDetails);
     const isShopeePay = caption === "shopeepay" || /\bshopee\s*pay\b/i.test(text) ||
       hasShopeePayLayout;
     return {
