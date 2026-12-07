@@ -8,6 +8,7 @@ const { createWorker } = require("tesseract.js");
 const token = process.env.TELEGRAM_BOT_TOKEN;
 const publicUrl = process.env.RENDER_EXTERNAL_URL;
 const accountName = process.env.ACTUAL_ACCOUNT_NAME?.trim();
+const shopeePayAccountName = "Credit Card";
 const allowedUsers = new Set(
   (process.env.ALLOWED_TELEGRAM_IDS || "")
     .split(",")
@@ -155,7 +156,7 @@ function parseReceipt(text, imageId, isShopeePay) {
   return {
     transactions,
     preview: [
-      isShopeePay ? `ShopeePay receipt · ${accountName || "No account configured"}` : "Single receipt preview",
+      isShopeePay ? `ShopeePay receipt · ${shopeePayAccountName}` : "Single receipt preview",
       `Amount: ${amount}`,
       `Date: ${paymentTime || date || "Could not read"}`,
       `Payee: ${payee || "Could not read"}`,
@@ -400,7 +401,7 @@ async function readImage(fileId, caption) {
     if (caption === "shopeepay" && isHistory) {
       return {
         transactions: [],
-        preview: "Send a single payment receipt with the shopeepay caption. Send transaction history without a caption.",
+        preview: "Send a single ShopeePay payment receipt. Send transaction history without a caption.",
       };
     }
 
@@ -412,7 +413,14 @@ async function readImage(fileId, caption) {
     }
 
     stage = "Single receipt parser";
-    return parseReceipt(text, imageId, caption === "shopeepay");
+    const hasShopeePayLayout = /\byou\s+paid\b/i.test(text) &&
+      /\bpayment\s+time\b/i.test(text) && /\brecipient\s+id\s+no\b/i.test(text);
+    const isShopeePay = caption === "shopeepay" || /\bshopee\s*pay\b/i.test(text) ||
+      hasShopeePayLayout;
+    return {
+      ...parseReceipt(text, imageId, isShopeePay),
+      destination: isShopeePay ? shopeePayAccountName : accountName,
+    };
   } catch (error) {
     throw new Error(`${stage}: ${error?.message || error}`);
   } finally {
@@ -426,14 +434,14 @@ async function readImage(fileId, caption) {
   }
 }
 
-async function importIntoActual(transactions) {
+async function importIntoActual(transactions, destination = accountName) {
   const serverURL = process.env.ACTUAL_SERVER_URL?.trim();
   const syncId = process.env.ACTUAL_SYNC_ID?.trim();
   const password = process.env.ACTUAL_SERVER_PASSWORD;
   const encryptionPassword = process.env.ACTUAL_BUDGET_PASSWORD;
 
-  if (!serverURL || !syncId || !password || !accountName) {
-    throw new Error("Check ACTUAL_SERVER_URL, ACTUAL_SYNC_ID, ACTUAL_SERVER_PASSWORD and ACTUAL_ACCOUNT_NAME.");
+  if (!serverURL || !syncId || !password || !destination) {
+    throw new Error("Check ACTUAL_SERVER_URL, ACTUAL_SYNC_ID, ACTUAL_SERVER_PASSWORD and the destination account name.");
   }
 
   const api = require("@actual-app/api");
@@ -448,9 +456,9 @@ async function importIntoActual(transactions) {
     }
 
     const accounts = await api.getAccounts();
-    const matches = accounts.filter(account => account.name === accountName && !account.closed);
+    const matches = accounts.filter(account => account.name === destination && !account.closed);
     if (matches.length !== 1) {
-      throw new Error(`Expected one open Actual account named "${accountName}".`);
+      throw new Error(`Expected one open Actual account named "${destination}".`);
     }
 
     const result = await api.importTransactions(matches[0].id, transactions, {
@@ -462,7 +470,7 @@ async function importIntoActual(transactions) {
     const added = result.added?.length || 0;
     const updated = result.updated?.length || 0;
     const errors = result.errors?.length || 0;
-    return `${accountName}: ${added} added, ${updated} updated.` +
+    return `${destination}: ${added} added, ${updated} updated.` +
       (errors ? ` ${errors} import issue(s). Check Actual before retrying.` : "");
   } finally {
     try {
@@ -507,7 +515,7 @@ async function handleMessage(message) {
   }
 
   if (command === "/start" || command === "/help") {
-    await reply(chatId, "Send a transaction-history screenshot for OCR, or send one ShopeePay receipt with the caption shopeepay. Verify the preview and use the import command shown.");
+    await reply(chatId, "Send a transaction-history screenshot or a single ShopeePay receipt. Verify the preview and use the import command shown.");
     return;
   }
 
@@ -548,7 +556,7 @@ async function handleMessage(message) {
         return;
       }
 
-      const result = await importIntoActual(pending.transactions);
+      const result = await importIntoActual(pending.transactions, pending.destination);
       pendingImports.delete(userId);
       await reply(chatId, result);
       return;
@@ -560,11 +568,11 @@ async function handleMessage(message) {
       ? "Reading your image with Gemini…"
       : "Reading your image with OCR…");
 
-    const { preview, transactions } = await readImage(file.file_id, caption);
-    const canImport = Boolean(accountName && transactions.length);
+    const { preview, transactions, destination = accountName } = await readImage(file.file_id, caption);
+    const canImport = Boolean(destination && transactions.length);
     const code = randomBytes(4).toString("hex");
     const messageText = canImport
-      ? `${preview}\n\nAfter verifying, send /import ${code} within 10 minutes to add ${transactions.length} transaction(s) to ${accountName}.`
+      ? `${preview}\n\nAfter verifying, send /import ${code} within 10 minutes to add ${transactions.length} transaction(s) to ${destination}.`
       : preview;
 
     if (messageText.length > 3900) {
@@ -576,6 +584,7 @@ async function handleMessage(message) {
       pendingImports.set(userId, {
         code,
         transactions,
+        destination,
         expiresAt: Date.now() + 600000,
       });
     }
